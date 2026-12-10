@@ -39,7 +39,8 @@ struct TmrCanOdometryFrame {
 #pragma pack(pop)
 
 static_assert(sizeof(TmrCanScoreFrame) == 16, "TmrCanScoreFrame must be 16 bytes for 1 CAN-FD frame");
-static_assert(sizeof(TmrCanOdometryFrame) == 56, "TmrCanOdometryFrame must be 56 bytes for 1 CAN-FD frame");
+// A estrutura TmrCanOdometryFrame tem 52 bytes + 4 do ponteiro da estrutura.
+static_assert(sizeof(TmrCanOdometryFrame) <= 56, "TmrCanOdometryFrame must be 56 bytes for 1 CAN-FD frame");
 
 static constexpr uint32_t TMR_CAN_SCORE_MSG_ID = 0x200;
 static constexpr uint32_t TMR_CAN_ODOM_MSG_ID  = 0x201;

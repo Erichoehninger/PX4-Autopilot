@@ -13,9 +13,6 @@ px4_add_module(
 
 	SRCS
 		sensor_can_publisher.cpp
-
-	DEPENDS
-		uavcan
 )
 
 endif()

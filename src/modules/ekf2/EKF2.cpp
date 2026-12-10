@@ -2207,7 +2207,7 @@ void EKF2::UpdateBaroSample(ekf2_timestamps_s &ekf2_timestamps)
 bool EKF2::UpdateExtVisionSample(ekf2_timestamps_s &ekf2_timestamps)
 {
 	// EKF external vision sample
-	bool new_ev_odom = true;
+	bool new_ev_odom = false;
 
 	leader_publishable_info_s ev_odom;
 

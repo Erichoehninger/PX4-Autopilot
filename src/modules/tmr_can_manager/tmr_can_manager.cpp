@@ -8,6 +8,7 @@
 #include <px4_platform_common/log.h>
 #include <px4_platform_common/getopt.h>
 #include <cmath>
+#define EKF2_MAX_INSTANCES 3
 
 TmrCanManager::TmrCanManager() :
 	ModuleParams(nullptr),
@@ -97,13 +98,13 @@ void TmrCanManager::EvaluateLeaderConsensus()
 
 void TmrCanManager::PublishLocalScore()
 {
-	TmrCanScoreFrame score_frame{};
+	/*TmrCanScoreFrame score_frame{};
 	score_frame.node_id = _node_id;
 	score_frame.current_leader_id = _current_leader_id;
 	score_frame.timestamp_utc_us = hrt_absolute_time();
 	score_frame.score = _self_score;
 
-	// In hardware runtime, score_frame is serialized to CAN-FD frame (ID 0x200) via FDCAN driver.
+	// In hardware runtime, score_frame is serialized to CAN-FD frame (ID 0x200) via FDCAN driver.*/
 }
 
 void TmrCanManager::BroadcastLeaderOdometry()
@@ -112,7 +113,7 @@ void TmrCanManager::BroadcastLeaderOdometry()
 		return; // Only leader broadcasts state over CAN-FD
 	}
 
-	vehicle_odometry_s odom{};
+	/*vehicle_odometry_s odom{};
 
 	if (_vehicle_odometry_sub.update(&odom)) {
 		TmrCanOdometryFrame frame{};
@@ -134,7 +135,7 @@ void TmrCanManager::BroadcastLeaderOdometry()
 		frame.velocity[2] = odom.velocity[2];
 
 		// In hardware runtime, frame is serialized to CAN-FD frame (ID 0x201) via FDCAN driver.
-	}
+	}*/
 }
 
 void TmrCanManager::ProcessIncomingCanFrames()

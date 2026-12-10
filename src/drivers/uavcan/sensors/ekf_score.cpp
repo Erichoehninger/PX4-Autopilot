@@ -27,6 +27,7 @@ void UavcanEkfScoreBridge::ekf_score_cb(
 	s.timestamp = hrt_absolute_time();
 
 	s.instance_id = msg.instance_id;
+	s.leader_id   = msg.leader_id;
 	s.vel_test   = msg.vel_test;
 	s.pos_test   = msg.pos_test;
 	s.hgt_test   = msg.hgt_test;
@@ -69,6 +70,7 @@ void UavcanEkfScoreTxBridge::update()
 	globaldrones::EkfScore msg{};
 
 	msg.instance_id   = s.instance_id;
+	msg.leader_id     = s.leader_id;
 	msg.vel_test      = s.vel_test;
 	msg.pos_test      = s.pos_test;
 	msg.hgt_test      = s.hgt_test;

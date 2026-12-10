@@ -92,6 +92,7 @@
 #include <uORB/topics/leader_publishable_info.h>
 #include <uORB/topics/ekf_score.h>
 
+
 class ControlAllocator : public ModuleBase<ControlAllocator>, public ModuleParams, public px4::ScheduledWorkItem
 {
 public:
@@ -209,7 +210,7 @@ private:
 	ekf_score_s _ekf_score{};
 
 
-	int32_t _my_id;
+	int32_t _my_id{-1};
 
 	matrix::Vector3f _torque_sp;
 	matrix::Vector3f _thrust_sp;
@@ -235,7 +236,8 @@ private:
 		(ParamInt<px4::params::CA_AIRFRAME>) _param_ca_airframe,
 		(ParamInt<px4::params::CA_METHOD>) _param_ca_method,
 		(ParamInt<px4::params::CA_FAILURE_MODE>) _param_ca_failure_mode,
-		(ParamInt<px4::params::CA_R_REV>) _param_r_rev
+		(ParamInt<px4::params::CA_R_REV>) _param_r_rev,
+		(ParamInt<px4::params::SYS_PX4_COMM_ID>) _param_sys_px4_comm_id
 	)
 
 };

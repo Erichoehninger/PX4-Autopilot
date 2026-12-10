@@ -34,7 +34,10 @@ struct EkfScore {
     uint16_t ekf_flags;
     uint8_t  nav_state;
 
-    int32_t leader_id;
+    int32_t  leader_id;       // lider confirmado pelo quorum (-1 se nenhum)
+    int32_t  voted_leader_id; // voto local do emissor (-1 se nenhum)
+    uint32_t leader_epoch;    // epoch/term monotonico do consenso
+    float    filtered_score;  // score filtrado (EMA assimetrica na origem)
 };
 
 
@@ -88,8 +91,8 @@ struct LatencyStats {
 		PX4_INFO(
 			"lost packages: %d%% (%lu lost out of %lu)",
 			percentage_lost_pkgs(),
-			lost_packages,
-			samples + lost_packages
+			(unsigned long)lost_packages,
+			(unsigned long)(samples + lost_packages)
 		);
 	}
 	int percentage_lost_pkgs() const
@@ -115,7 +118,7 @@ struct PeerState {
 static constexpr int MAX_PEERS = 3;
 PeerState peers[MAX_PEERS];
 int32_t peer_ids[MAX_PEERS] = {-1, -1, -1}; // -1 = slot livre
-sem_t peers_sem;
+px4_sem_t peers_sem;
 
 
 bool verbose = true;
@@ -262,6 +265,9 @@ static EkfScore ekfScoreFromUorb(const ekf_score_s &u)
     s.timestamp_utc = u.timestamp_utc;
 
     s.leader_id = u.leader_id;      // <-- novo
+    s.voted_leader_id = u.leader_id;
+    s.leader_epoch = 0;
+    s.filtered_score = compute_score(s);
 
     return s;
 }

@@ -171,9 +171,8 @@ private:
 	void PublishAidSourceStatus(const hrt_abstime &timestamp);
 	void PublishAttitude(const hrt_abstime &timestamp);
 
-	/*provavelmente vai precisar fazer varredura pelas
-	instancias de lider e só pegar aque postou mais recentemente*/
-	uORB::Subscription _leader_publishable_info_sub{ORB_ID(leader_publishable_info), 1};
+	// Recebe a odometria do lider remoto publicada pelo sensor_can_publisher apenas nas servas (instancia 0)
+	uORB::Subscription _leader_publishable_info_sub{ORB_ID(leader_publishable_info)};
 
 #if defined(CONFIG_EKF2_BAROMETER)
 	void PublishBaroBias(const hrt_abstime &timestamp);

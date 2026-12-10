@@ -46,6 +46,7 @@
 #include <mathlib/math/Limits.hpp>
 #include <mathlib/math/Functions.hpp>
 
+
 using namespace matrix;
 using namespace time_literals;
 
@@ -61,8 +62,6 @@ ControlAllocator::ControlAllocator() :
 	_actuator_servos_pub.advertise();
 	_actuator_servos_trim_pub.advertise();
 
-	param_get(param_find("SYS_PX4_COMM_ID"), &_my_id);
-	_my_id = _my_id%256; // limit to 255, as we use uint8_t for the ID in leader_publishable_info
 	_ekf_score.leader_id = -1;   // sentinel: sem dado real ainda, não pode ser líder
 
 
@@ -110,6 +109,9 @@ ControlAllocator::init()
 void
 ControlAllocator::parameters_updated()
 {
+	const int32_t raw_id = _param_sys_px4_comm_id.get();
+	_my_id = (raw_id >= 0) ? (raw_id % 256) : -1;
+
 	_has_slew_rate = false;
 
 	for (int i = 0; i < MAX_NUM_MOTORS; ++i) {
@@ -448,12 +450,21 @@ ControlAllocator::Run()
 	}
 
 
-	if (_ekf_score_sub.updated()) {
-	_ekf_score_sub.copy(&_ekf_score);
+	if (_my_id < 0) {
+		_param_sys_px4_comm_id.update();
+		const int32_t raw_id = _param_sys_px4_comm_id.get();
+
+		if (raw_id >= 0) {
+			_my_id = raw_id % 256;
+		}
 	}
 
-	if (_ekf_score.leader_id == _my_id) {
-	publish_actuator_controls();
+	if (_ekf_score_sub.updated()) {
+		_ekf_score_sub.copy(&_ekf_score);
+	}
+
+	if (_my_id >= 0 && _ekf_score.leader_id == _my_id) {
+		publish_actuator_controls();
 	}
 
 
