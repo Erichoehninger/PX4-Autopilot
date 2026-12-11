@@ -415,11 +415,25 @@ void MulticopterPositionControl::Run()
 
 		_vehicle_land_detected_sub.update(&_vehicle_land_detected);
 
+		// Determine TMR standby status (non-leader while TMR consensus is active)
+		_ekf_score_sub.update(&_ekf_score);
+		int32_t raw_id = _param_sys_px4_comm_id.get();
+
+		if (raw_id < 0) {
+			_param_sys_px4_comm_id.update();
+			raw_id = _param_sys_px4_comm_id.get();
+		}
+
+		const bool tmr_active = (_ekf_score.timestamp > 0) && (hrt_elapsed_time(&_ekf_score.timestamp) < 500_ms);
+		const int32_t my_id = (raw_id >= 0) ? (raw_id % 256) : -1;
+		const bool is_tmr_standby = tmr_active && (my_id < 0 || _ekf_score.leader_id != my_id);
+
 		if (_param_mpc_use_hte.get()) {
 			hover_thrust_estimate_s hte;
 
 			if (_hover_thrust_estimate_sub.update(&hte)) {
-				if (hte.valid) {
+				// Avoid corrupting hover thrust estimate while in TMR standby
+				if (hte.valid && !is_tmr_standby) {
 					_control.updateHoverThrust(hte.hover_thrust);
 				}
 			}
@@ -491,7 +505,14 @@ void MulticopterPositionControl::Run()
 				_vehicle_constraints.speed_down = _param_mpc_z_vel_max_dn.get();
 			}
 
-			bool skip_takeoff = _param_com_throw_en.get();
+			// In TMR mode, a standby controller may become airborne via another leader
+			// without going through its own takeoff ramp (e.g., if already in LOITER).
+			// Advance straight to TakeoffState::flight once genuinely airborne so it
+			// never commands zero thrust upon leader takeover.
+			const bool tmr_airborne_skip = tmr_active && _vehicle_control_mode.flag_armed
+						       && !_vehicle_land_detected.landed
+						       && !_vehicle_land_detected.ground_contact;
+			bool skip_takeoff = _param_com_throw_en.get() || tmr_airborne_skip;
 			// handle smooth takeoff
 			_takeoff.updateTakeoffState(_vehicle_control_mode.flag_armed, _vehicle_land_detected.landed,
 						    _vehicle_constraints.want_takeoff,
@@ -518,7 +539,79 @@ void MulticopterPositionControl::Run()
 
 				// prevent any integrator windup
 				_control.resetIntegral();
+				_tmr_pos_offset.setZero();
+				_tmr_yaw_offset = 0.f;
 			}
+
+			// TMR bumpless transfer for position/velocity control:
+			// - While in TMR standby in flight: keep velocity integrators zeroed and track current pose
+			//   so standby attitude/thrust setpoints stay neutral without windup.
+			// - On takeover (standby -> leader): smoothly decay any initial position/yaw setpoint
+			//   discrepancy between old and new leader over TMR_HANDOVER_TAU_S.
+			trajectory_setpoint_s effective_setpoint = _setpoint;
+
+			if (flying && !flying_but_ground_contact) {
+				if (is_tmr_standby) {
+					_control.resetIntegral();
+					_tmr_pos_offset.setZero();
+					_tmr_yaw_offset = 0.f;
+
+					for (int i = 0; i < 3; i++) {
+						if (PX4_ISFINITE(effective_setpoint.position[i]) && PX4_ISFINITE(states.position(i))) {
+							effective_setpoint.position[i] = states.position(i);
+						}
+					}
+
+					if (PX4_ISFINITE(effective_setpoint.yaw) && PX4_ISFINITE(states.yaw)) {
+						effective_setpoint.yaw = states.yaw;
+					}
+
+				} else {
+					if (_was_tmr_standby) {
+						// Capture initial discrepancy between new leader's setpoint and actual vehicle pose
+						_control.resetIntegral();
+						_tmr_pos_offset.setZero();
+						_tmr_yaw_offset = 0.f;
+
+						for (int i = 0; i < 3; i++) {
+							if (PX4_ISFINITE(_setpoint.position[i]) && PX4_ISFINITE(states.position(i))) {
+								_tmr_pos_offset(i) = math::constrain(
+											     states.position(i) - _setpoint.position[i],
+											     -TMR_MAX_POS_OFFSET_M, TMR_MAX_POS_OFFSET_M);
+							}
+						}
+
+						if (PX4_ISFINITE(_setpoint.yaw) && PX4_ISFINITE(states.yaw)) {
+							_tmr_yaw_offset = matrix::wrap_pi(states.yaw - _setpoint.yaw);
+						}
+
+					} else if (_tmr_pos_offset.norm_squared() > 1e-6f || fabsf(_tmr_yaw_offset) > 1e-3f) {
+						const float decay = expf(-dt / TMR_HANDOVER_TAU_S);
+						_tmr_pos_offset *= decay;
+						_tmr_yaw_offset *= decay;
+
+						if (_tmr_pos_offset.norm_squared() <= 1e-6f) {
+							_tmr_pos_offset.setZero();
+						}
+
+						if (fabsf(_tmr_yaw_offset) <= 1e-3f) {
+							_tmr_yaw_offset = 0.f;
+						}
+					}
+
+					for (int i = 0; i < 3; i++) {
+						if (PX4_ISFINITE(effective_setpoint.position[i])) {
+							effective_setpoint.position[i] += _tmr_pos_offset(i);
+						}
+					}
+
+					if (PX4_ISFINITE(effective_setpoint.yaw)) {
+						effective_setpoint.yaw = matrix::wrap_pi(effective_setpoint.yaw + _tmr_yaw_offset);
+					}
+				}
+			}
+
+			_was_tmr_standby = is_tmr_standby;
 
 			// limit tilt during takeoff ramupup
 			const float tilt_limit_deg = (_takeoff.getTakeoffState() < TakeoffState::flight)
@@ -545,7 +638,7 @@ void MulticopterPositionControl::Run()
 				math::min(speed_up, _param_mpc_z_vel_max_up.get()), // takeoff ramp starts with negative velocity limit
 				math::max(speed_down, 0.f));
 
-			_control.setInputSetpoint(_setpoint);
+			_control.setInputSetpoint(effective_setpoint);
 
 			// update states
 			if (!PX4_ISFINITE(_setpoint.position[2])
@@ -598,6 +691,11 @@ void MulticopterPositionControl::Run()
 				}
 			}
 
+			// Keep velocity integrators strictly zeroed after update while in TMR standby
+			if (is_tmr_standby) {
+				_control.resetIntegral();
+			}
+
 			// Publish internal position control setpoints
 			// on top of the input/feed-forward setpoints these containt the PID corrections
 			// This message is used by other modules (such as Landdetector) to determine vehicle intention.
@@ -617,6 +715,9 @@ void MulticopterPositionControl::Run()
 			_takeoff.updateTakeoffState(_vehicle_control_mode.flag_armed, _vehicle_land_detected.landed, false, 10.f, true,
 						    vehicle_local_position.timestamp_sample);
 			_control.resetIntegral();
+			_tmr_pos_offset.setZero();
+			_tmr_yaw_offset = 0.f;
+			_was_tmr_standby = is_tmr_standby;
 		}
 
 		// Publish takeoff status

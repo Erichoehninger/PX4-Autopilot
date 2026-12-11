@@ -35,11 +35,20 @@ Cada Pixhawk roda o simulador interno de física 6-DOF + sensores (`10040_sihsim
 .\run_tmr_bench.ps1 --delay-ms 3 --jitter-ms 1.5 --loss-pct 2 --test all
 ```
 
-### 5. Modo interativo ao vivo (controlar as 3 Pixhawks manualmente)
-```powershell
-.\run_tmr_bench.ps1 --interactive
+### 5. Interface Gráfica 3D Wireframe + Modo Interativo ao Vivo
+No terminal **WSL (bash)**:
+```bash
+# Modo interativo (sobe a UI Web 3D em http://localhost:8765 + prompt tmr-bench> no terminal):
+sudo python3 tools/tmr_sitl_bench/tmr_bench.py --interactive
+
+# Apenas Interface Web 3D (sem prompt bloqueante no terminal; encerre pelo botão ou Ctrl+C):
+sudo python3 tools/tmr_sitl_bench/tmr_bench.py --ui
 ```
-Comandos dentro do prompt `tmr-bench>`:
+Depois abra **`http://localhost:8765`** no navegador do Windows (Chrome/Edge). Você verá:
+- **Aeronave Wireframe 3D interativa** (arraste para girar, scroll para zoom, atitude ao vivo vinda do quatérnio da líder), com as 3 Pixhawks diferenciadas por cor (**PX4 #0 Vermelho**, **PX4 #1 Verde**, **PX4 #2 Roxo**), **destaque dourado pulsante na líder ativa** e pulsos animados de comando saindo da líder para os 4 motores/ESCs.
+- **Botões ao vivo por controladora**: *Cortar/Reconectar Cabo*, *Kill (Energia)/Reboot*, *Falha GPS+Baro*, *NSH Status*, além de controles `tc netem`, console NSH direto e gráficos em tempo real (EKF Score e Líder Confirmado).
+
+Comandos opcionais no prompt `tmr-bench>`:
 - `live` — estado ao vivo no fio Ethernet (`filt`, `raw`, `vote`, `conf`, `epoch`, `LPI_last`)
 - `0: sensor_can_publisher status` — envia qualquer comando NSH para a PX4 `0`, `1` ou `2`
 - `cut 0` / `replug 0` — desconecta / reconecta o cabo Ethernet da PX4 `#0`

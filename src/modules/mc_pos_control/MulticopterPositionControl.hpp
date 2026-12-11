@@ -58,6 +58,7 @@
 #include <uORB/Publication.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionCallback.hpp>
+#include <uORB/topics/ekf_score.h>
 #include <uORB/topics/hover_thrust_estimate.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/trajectory_setpoint.h>
@@ -103,6 +104,7 @@ private:
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 
+	uORB::Subscription _ekf_score_sub{ORB_ID(ekf_score)};
 	uORB::Subscription _hover_thrust_estimate_sub{ORB_ID(hover_thrust_estimate)};
 	uORB::Subscription _trajectory_setpoint_sub{ORB_ID(trajectory_setpoint)};
 	uORB::Subscription _vehicle_constraints_sub{ORB_ID(vehicle_constraints)};
@@ -115,6 +117,14 @@ private:
 	trajectory_setpoint_s _setpoint{PositionControl::empty_trajectory_setpoint};
 	trajectory_setpoint_s _last_valid_setpoint{PositionControl::empty_trajectory_setpoint};
 	vehicle_control_mode_s _vehicle_control_mode{};
+	ekf_score_s _ekf_score{};
+
+	// TMR bumpless transfer state
+	bool _was_tmr_standby{false};
+	matrix::Vector3f _tmr_pos_offset{};
+	float _tmr_yaw_offset{0.f};
+	static constexpr float TMR_HANDOVER_TAU_S = 0.6f;
+	static constexpr float TMR_MAX_POS_OFFSET_M = 2.5f;
 
 	vehicle_constraints_s _vehicle_constraints {
 		.timestamp = 0,
@@ -189,7 +199,8 @@ private:
 
 		(ParamFloat<px4::params::MPC_XY_ERR_MAX>) _param_mpc_xy_err_max,
 		(ParamFloat<px4::params::MPC_YAWRAUTO_MAX>) _param_mpc_yawrauto_max,
-		(ParamFloat<px4::params::MPC_YAWRAUTO_ACC>) _param_mpc_yawrauto_acc
+		(ParamFloat<px4::params::MPC_YAWRAUTO_ACC>) _param_mpc_yawrauto_acc,
+		(ParamInt<px4::params::SYS_PX4_COMM_ID>)    _param_sys_px4_comm_id
 	);
 
 	math::WelfordMean<float> _sample_interval_s{};

@@ -129,6 +129,7 @@ class WirePacket:
     hdg_test: float = float("nan")
     # Campos de ETH_MSG_LEADER_INFO
     lpi_pos: Tuple[float, float, float] = (float("nan"), float("nan"), float("nan"))
+    lpi_q: Tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
     # Texto
     text: str = ""
 
@@ -242,6 +243,9 @@ class EthernetWireSniffer:
         self.packets: List[WirePacket] = []
         self.latest_score: Dict[int, WirePacket] = {}
         self.latest_lpi: Dict[int, WirePacket] = {}
+        self.ui_history: Dict[int, deque] = {0: deque(maxlen=420), 1: deque(maxlen=420), 2: deque(maxlen=420)}
+        self._last_hist_t: Dict[int, float] = {0: -1.0, 1: -1.0, 2: -1.0}
+        self._recent_ts: Dict[int, deque] = {0: deque(maxlen=120), 1: deque(maxlen=120), 2: deque(maxlen=120)}
         self._sock: Optional[socket.socket] = None
 
     def start(self) -> None:
@@ -326,6 +330,7 @@ class EthernetWireSniffer:
             elif msg_type == ETH_MSG_LEADER_INFO:
                 fields = struct.unpack_from(LPI_FMT, payload, 0)
                 pkt.lpi_pos = (fields[3], fields[4], fields[5])
+                pkt.lpi_q = (fields[6], fields[7], fields[8], fields[9])
             else:
                 pkt.text = payload.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
 
@@ -333,6 +338,13 @@ class EthernetWireSniffer:
                 self.packets.append(pkt)
                 if msg_type == ETH_MSG_EKF_SCORE:
                     self.latest_score[sender_id] = pkt
+                    if sender_id in self._recent_ts:
+                        self._recent_ts[sender_id].append(t_s)
+                        if (t_s - self._last_hist_t[sender_id]) >= 0.05:
+                            self.ui_history[sender_id].append(
+                                (round(t_s, 3), round(pkt.filtered_score, 4), pkt.confirmed_leader)
+                            )
+                            self._last_hist_t[sender_id] = t_s
                 elif msg_type == ETH_MSG_LEADER_INFO:
                     self.latest_lpi[sender_id] = pkt
 
@@ -372,7 +384,9 @@ class SimulatedPixhawk:
 
     def start(self, autostart: int = 10040) -> None:
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        # Limpa parâmetros antigos para garantir boot determinístico
+        # Limpa sockets/locks e parâmetros antigos desta instância para garantir boot limpo
+        for p in (Path(f"/tmp/px4-sock-{self.node_id}"), Path(f"/tmp/px4_lock-{self.node_id}")):
+            p.unlink(missing_ok=True)
         for fname in ("parameters.bson", "parameters_backup.bson"):
             p = self.work_dir / fname
             if p.exists():
@@ -387,6 +401,18 @@ class SimulatedPixhawk:
         env["PX4_PARAM_EKF2_EVP_NOISE"] = "0.01"
         env["PX4_PARAM_SDLOG_MODE"] = "1"       # grava .ulg desde o boot
         env["PX4_PARAM_SDLOG_PROFILE"] = "1"
+        # Permite armar e decolar autonomamente em SITL sem rádio RC físico
+        env["PX4_PARAM_COM_RCL_EXCEPT"] = "7"
+        env["PX4_PARAM_COM_RC_IN_MODE"] = "4"
+        env["PX4_PARAM_NAV_DLL_ACT"] = "0"
+        env["PX4_PARAM_MIS_TAKEOFF_ALT"] = "5.0"
+        env["PX4_PARAM_COM_DISARM_PRFLT"] = "-1"
+        env["PX4_PARAM_COM_DISARM_LAND"] = "2.0"
+        # Em GD_sitl, PWMSim usa prefixo HIL_ACT (em vez de PWM_MAIN de px4_sitl)
+        env["PX4_PARAM_HIL_ACT_FUNC1"] = "101"
+        env["PX4_PARAM_HIL_ACT_FUNC2"] = "102"
+        env["PX4_PARAM_HIL_ACT_FUNC3"] = "103"
+        env["PX4_PARAM_HIL_ACT_FUNC4"] = "104"
         # Desabilita lockstep para que cada Pixhawk rode em tempo real independente (como hardware!)
         env["PX4_SIM_SPEED_FACTOR"] = "1"
 
@@ -471,6 +497,8 @@ class SimulatedPixhawk:
                 pass
             self.proc.wait(timeout=3.0)
         self.alive = False
+        for p in (Path(f"/tmp/px4-sock-{self.node_id}"), Path(f"/tmp/px4_lock-{self.node_id}")):
+            p.unlink(missing_ok=True)
         print(f"[PX4 #{self.node_id}] HARD KILL (queda súbita de energia simulada)")
 
     def stop_graceful(self) -> None:
@@ -864,14 +892,27 @@ class TmrHardwareBench:
         }
         self.events: List[BenchEvent] = []
         self.verdicts: List[TestVerdict] = []
+        self.sensor_fault: Dict[int, bool] = {0: False, 1: False, 2: False}
+        self._rebooting: Dict[int, bool] = {0: False, 1: False, 2: False}
+        self._action_lock = threading.Lock()
+        self._ui_last_eval_t: Optional[float] = None
+        self._ui_disagreement_ms: float = 0.0
+        self._ui_split_brain_ms: float = 0.0
+        self.current_test: str = "Inicialização"
+        self.current_test_desc: str = "Preparando 3× PX4 SITL + EKF2..."
+        self.current_test_step: str = "Iniciando cluster..."
 
     def mark(self, label: str, kind: str = "info") -> float:
         t = self.sniffer.now_s()
         self.events.append(BenchEvent(t_s=t, label=label, kind=kind))
+        self.current_test_step = label
         print(f"[t={t:6.2f}s] {label}")
         return t
 
     def start_cluster(self, stagger_ms: float = 150.0) -> None:
+        # Encerra eventuais processos px4 SITL órfãos de sessões anteriores interrompidas
+        subprocess.run(["pkill", "-9", "-f", str(self.px4_bin)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.2)
         # Remove sockets/locks residuais de sessões anteriores
         for p in Path("/tmp").glob("px4-sock-*"):
             p.unlink(missing_ok=True)
@@ -1033,11 +1074,16 @@ class TmrHardwareBench:
 
         # Reinicia a Pixhawk morta e verifica reintegração
         self.mark(f"RECOVERY: reboot PX4 #{leader}", "recovery")
-        self.nodes[leader].start()
-        boot_ok = self.nodes[leader].wait_boot(timeout_s=25.0)
+        self._rebooting[leader] = True
+        try:
+            self.nodes[leader].start()
+            boot_ok = self.nodes[leader].wait_boot(timeout_s=25.0)
+            if boot_ok:
+                time.sleep(2.0)
+                self.nodes[leader].send_cmd("sensor_can_publisher start -1")
+        finally:
+            self._rebooting[leader] = False
         if boot_ok:
-            time.sleep(2.0)
-            self.nodes[leader].send_cmd("sensor_can_publisher start -1")
             t_rejoin = self.sniffer.now_s()
             time.sleep(2.5)
             t_end = self.sniffer.now_s()
@@ -1067,10 +1113,11 @@ class TmrHardwareBench:
         if leader < 0:
             leader = 0
 
-        # Injeta falha real de GPS + Mag stuck no líder para degradar o EKF2 de verdade
-        t_ev = self.mark(f"FAULT: GPS+BARO off on PX4 #{leader}", "fault")
-        self.nodes[leader].send_cmd("failure gps off")
-        self.nodes[leader].send_cmd("failure baro off")
+        # Injeta falha real nos módulos SIH (sensor_gps_sim stop + offset de 300 Pa no barômetro)
+        t_ev = self.mark(f"FAULT: GPS stop + BARO +300Pa on PX4 #{leader}", "fault")
+        self.nodes[leader].send_cmd("sensor_gps_sim stop")
+        self.nodes[leader].send_cmd("param set SIM_BARO_OFF_P 300")
+        self.sensor_fault[leader] = True
         time.sleep(5.0)
         t_mid = self.sniffer.now_s()
 
@@ -1080,17 +1127,20 @@ class TmrHardwareBench:
         new_leader = self.sniffer.current_consensus_leader()
 
         # Restaura sensores
-        self.mark(f"RECOVERY: sensors ok on PX4 #{leader}", "recovery")
-        self.nodes[leader].send_cmd("failure gps ok")
-        self.nodes[leader].send_cmd("failure baro ok")
+        self.mark(f"RECOVERY: GPS start + BARO 0Pa on PX4 #{leader}", "recovery")
+        self.nodes[leader].send_cmd("param set SIM_BARO_OFF_P 0")
+        self.nodes[leader].send_cmd("sensor_gps_sim start")
+        self.sensor_fault[leader] = False
         time.sleep(2.5)
 
         passed = (
-            ana_fault.split_brain_vote_ms <= 40.0
+            new_leader in (0, 1, 2)
+            and new_leader != leader
+            and ana_fault.split_brain_vote_ms <= 40.0
             and ana_fault.split_brain_lpi_ms <= 60.0
             and ana_fault.disagreement_pct < 5.0
         )
-        switched_str = f"trocou {leader}→{new_leader}" if new_leader != leader else f"manteve {leader} (score não excedeu margem)"
+        switched_str = f"trocou {leader}→{new_leader}" if new_leader != leader else f"NÃO trocou (manteve {leader})"
         summary = (
             f"{switched_str} | transição={ana_fault.transition_ms:.1f}ms | "
             f"discord={ana_fault.disagreement_ms:.1f}ms ({ana_fault.disagreement_pct:.2f}%) | "
@@ -1179,11 +1229,164 @@ class TmrHardwareBench:
         self.verdicts.append(v)
         return v
 
+    def arm_and_takeoff(self) -> None:
+        self.mark("FLIGHT: arm + takeoff (5m) em todas as Pixhawks vivas", "phase")
+        for i in range(3):
+            if self.nodes[i].alive:
+                self.nodes[i].send_cmd("commander arm -f")
+        time.sleep(0.5)
+        for i in range(3):
+            if self.nodes[i].alive:
+                self.nodes[i].send_cmd("commander takeoff")
+
+    def command_land(self) -> None:
+        self.mark("FLIGHT: commander land", "phase")
+        for i in range(3):
+            if self.nodes[i].alive:
+                self.nodes[i].send_cmd("commander land")
+
+    def query_local_pos(self, node_id: int) -> Optional[Tuple[float, float, float]]:
+        if not self.nodes[node_id].alive:
+            return None
+        out = self.nodes[node_id].query_cmd("listener vehicle_local_position -n 1", wait_s=0.45)
+        txt = "\n".join(out)
+        mx = re.search(r"\bx:\s*(-?[0-9]+(?:\.[0-9]+)?)", txt)
+        my = re.search(r"\by:\s*(-?[0-9]+(?:\.[0-9]+)?)", txt)
+        mz = re.search(r"\bz:\s*(-?[0-9]+(?:\.[0-9]+)?)", txt)
+        if mx and my and mz:
+            return (float(mx.group(1)), float(my.group(1)), float(mz.group(1)))
+        return None
+
+    def current_altitude_m(self) -> float:
+        leader = self.sniffer.current_consensus_leader(max_age_s=0.5)
+        _, latest_lpi = self.sniffer.snapshot_latest()
+        lp = latest_lpi.get(leader) if leader >= 0 else None
+        if lp is None and latest_lpi:
+            lp = max(latest_lpi.values(), key=lambda x: x.t_s)
+        if lp is not None and math.isfinite(lp.lpi_pos[2]):
+            return max(0.0, -lp.lpi_pos[2])
+        return 0.0
+
+    def test_inflight_failover(self) -> TestVerdict:
+        """
+        Teste dinâmico EM VOO:
+          1. Arma e decola o GD350 (3 Pixhawks acopladas no mesmo corpo rígido SIH) até ~5m.
+          2. Mede erro de convergência EKF2 (posição 3D) entre líder e servas durante o voo.
+          3. Injeta falha GPS+Baro no líder EM VOO -> valida troca limpa sem queda.
+          4. Injeta SIGKILL no líder atual EM VOO -> valida captura no ar pelo novo líder.
+          5. Comanda pouso e reinicia a Pixhawk morta.
+        """
+        self.arm_and_takeoff()
+
+        # Aguarda subir acima de 3.2m (até 14s)
+        max_alt_climb = 0.0
+        deadline = time.monotonic() + 14.0
+        while time.monotonic() < deadline:
+            alt = self.current_altitude_m()
+            max_alt_climb = max(max_alt_climb, alt)
+            if alt >= 3.5:
+                time.sleep(1.5)
+                break
+            time.sleep(0.25)
+
+        alt_hover = self.current_altitude_m()
+        l_start = self.sniffer.current_consensus_leader()
+        if l_start < 0:
+            l_start = 0
+
+        # Verifica convergência EKF2 das servas em relação à líder em voo
+        pos_by_node: Dict[int, Tuple[float, float, float]] = {}
+        for i in range(3):
+            p = self.query_local_pos(i)
+            if p is not None:
+                pos_by_node[i] = p
+        max_slave_err = 0.0
+        if l_start in pos_by_node:
+            lx, ly, lz = pos_by_node[l_start]
+            for i, (px, py, pz) in pos_by_node.items():
+                if i != l_start:
+                    err = math.sqrt((px - lx) ** 2 + (py - ly) ** 2 + (pz - lz) ** 2)
+                    max_slave_err = max(max_slave_err, err)
+
+        act_ok_air, act_msg_air = self.verify_actuators_single_leader(l_start)
+
+        # Falha #1 EM VOO: GPS+Baro no líder
+        t_f1 = self.mark(f"IN-FLIGHT FAULT #1: GPS+BARO on leader #{l_start} (alt={alt_hover:.1f}m)", "fault")
+        self.nodes[l_start].send_cmd("sensor_gps_sim stop")
+        self.nodes[l_start].send_cmd("param set SIM_BARO_OFF_P 300")
+        self.sensor_fault[l_start] = True
+        min_alt_f1 = alt_hover
+        for _ in range(18):
+            time.sleep(0.25)
+            min_alt_f1 = min(min_alt_f1, self.current_altitude_m())
+        t_f1_end = self.sniffer.now_s()
+        l_after_f1 = self.sniffer.current_consensus_leader()
+        ana_f1 = analyze_window(self.sniffer.packets, t_f1, t_f1_end, expected_alive=[0, 1, 2], event_t=t_f1)
+
+        # Restaura sensores da antiga líder
+        self.nodes[l_start].send_cmd("param set SIM_BARO_OFF_P 0")
+        self.nodes[l_start].send_cmd("sensor_gps_sim start")
+        self.sensor_fault[l_start] = False
+        time.sleep(1.0)
+
+        # Falha #2 EM VOO: SIGKILL no líder atual no ar!
+        l_kill = l_after_f1 if l_after_f1 in (0, 1, 2) else l_start
+        survivors = [i for i in range(3) if i != l_kill]
+        t_f2 = self.mark(f"IN-FLIGHT FAULT #2: SIGKILL leader #{l_kill} (alt={self.current_altitude_m():.1f}m)", "fault")
+        self.nodes[l_kill].kill_hard()
+        min_alt_f2 = self.current_altitude_m()
+        for _ in range(16):
+            time.sleep(0.2)
+            min_alt_f2 = min(min_alt_f2, self.current_altitude_m())
+        t_f2_end = self.sniffer.now_s()
+        alt_after_kill = self.current_altitude_m()
+        l_after_f2 = self.sniffer.current_consensus_leader()
+        ana_f2 = analyze_window(self.sniffer.packets, t_f2, t_f2_end, expected_alive=survivors, event_t=t_f2)
+
+        # Pouso + reboot da Pixhawk morta para deixar o cluster limpo
+        self.command_land()
+        time.sleep(4.5)
+        self._rebooting[l_kill] = True
+        try:
+            self.nodes[l_kill].start()
+            if self.nodes[l_kill].wait_boot(25.0):
+                time.sleep(2.0)
+                self.nodes[l_kill].send_cmd("sensor_can_publisher start -1")
+        finally:
+            self._rebooting[l_kill] = False
+
+        passed = (
+            max_alt_climb >= 3.2
+            and act_ok_air
+            and max_slave_err < 1.5
+            and l_after_f1 != l_start
+            and l_after_f2 in survivors
+            and alt_after_kill >= 2.0
+            and ana_f1.split_brain_vote_ms <= 40.0
+            and ana_f2.split_brain_vote_ms <= 40.0
+            and ana_f2.failover_latency_ms <= 260.0
+        )
+        summary = (
+            f"alt_voo={alt_hover:.1f}m | err_serva={max_slave_err:.2f}m | {act_msg_air} | "
+            f"GPS_fail {l_start}→{l_after_f1} (trans={ana_f1.transition_ms:.0f}ms, min_alt={min_alt_f1:.1f}m) | "
+            f"KILL_ar {l_kill}→{l_after_f2} (failover={ana_f2.failover_latency_ms:.0f}ms, alt_pos={alt_after_kill:.1f}m, "
+            f"sb={ana_f1.split_brain_vote_ms:.0f}/{ana_f2.split_brain_vote_ms:.0f}ms)"
+        )
+        v = TestVerdict(
+            "inflight",
+            passed,
+            summary,
+            {"alt_hover_m": alt_hover, "max_slave_err_m": max_slave_err, "kill_failover_ms": ana_f2.failover_latency_ms},
+        )
+        self.verdicts.append(v)
+        return v
+
     # ------------------------------------------------------------------
     # Modo Interativo ao Vivo
     # ------------------------------------------------------------------
 
-    def interactive_shell(self) -> None:
+    def interactive_shell(self, shutdown_event: Optional[threading.Event] = None) -> None:
+        import select
         print(
             "\n================ MODO INTERATIVO (3× PIXHAWK REAIS) ================\n"
             "Comandos disponíveis:\n"
@@ -1194,17 +1397,32 @@ class TmrHardwareBench:
             "  kill <id>               SIGKILL na PX4 <id> (queda de energia)\n"
             "  reboot <id>             Reinicia a PX4 <id>\n"
             "  fault <id> <sensor> <m> Ex: fault 0 gps off | fault 0 gps ok\n"
+            "  takeoff / land          Arma e decola para 5m / pousa a aeronave compartilhada\n"
             "  live                    Mostra estado instantâneo no fio Ethernet\n"
             "  quit                    Encerra e salva relatório HTML + CSV + ULogs\n"
             "===================================================================="
         )
+        sys.stdout.write("tmr-bench> ")
+        sys.stdout.flush()
         while True:
+            if shutdown_event and shutdown_event.is_set():
+                print("\n[UI] Encerramento solicitado pela interface web.")
+                break
             try:
-                line = input("tmr-bench> ").strip()
+                ready, _, _ = select.select([sys.stdin], [], [], 0.25)
+                if not ready:
+                    continue
+                raw_line = sys.stdin.readline()
+                if raw_line == "":
+                    print()
+                    break
+                line = raw_line.strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 break
             if not line:
+                sys.stdout.write("tmr-bench> ")
+                sys.stdout.flush()
                 continue
             if line in ("quit", "exit", "q"):
                 break
@@ -1224,6 +1442,8 @@ class TmrHardwareBench:
                         )
                     else:
                         print(f"  PX4 #{nid} | OFFLINE / SEM PACOTES")
+                sys.stdout.write("tmr-bench> ")
+                sys.stdout.flush()
                 continue
 
             m = re.match(r"^([012])\s*:\s*(.+)$", line)
@@ -1233,6 +1453,8 @@ class TmrHardwareBench:
                 out = self.nodes[nid].query_cmd(cmd, wait_s=0.6)
                 for ol in out:
                     print(f"  [PX4 #{nid}] {ol}")
+                sys.stdout.write("tmr-bench> ")
+                sys.stdout.flush()
                 continue
 
             parts = line.split()
@@ -1263,15 +1485,222 @@ class TmrHardwareBench:
                         time.sleep(2.0)
                         self.nodes[nid].send_cmd("sensor_can_publisher start -1")
                         print(f"[BENCH] PX4 #{nid} reiniciada e conectada!")
-                elif op == "fault" and len(parts) >= 4:
+                elif op == "takeoff":
+                    self.arm_and_takeoff()
+                elif op == "land":
+                    self.command_land()
+                elif op == "fault" and len(parts) >= 3:
                     nid = int(parts[1])
-                    fcmd = "failure " + " ".join(parts[2:])
-                    self.mark(f"PX4 #{nid}: {fcmd}", "fault")
-                    self.nodes[nid].send_cmd(fcmd)
+                    mode = " ".join(parts[2:]).lower()
+                    if mode in ("gps off", "gps", "off"):
+                        self.mark(f"PX4 #{nid}: sensor_gps_sim stop + SIM_BARO_OFF_P 300", "fault")
+                        self.nodes[nid].send_cmd("sensor_gps_sim stop")
+                        self.nodes[nid].send_cmd("param set SIM_BARO_OFF_P 300")
+                        self.sensor_fault[nid] = True
+                    elif mode in ("mag", "mag off"):
+                        self.mark(f"PX4 #{nid}: SIM_MAG_OFFSET_X 1.5", "fault")
+                        self.nodes[nid].send_cmd("param set SIM_MAG_OFFSET_X 1.5")
+                        self.sensor_fault[nid] = True
+                    elif mode in ("ok", "gps ok", "restore"):
+                        self.mark(f"PX4 #{nid}: restore GPS/BARO/MAG", "recovery")
+                        self.nodes[nid].send_cmd("param set SIM_BARO_OFF_P 0")
+                        self.nodes[nid].send_cmd("param set SIM_MAG_OFFSET_X 0")
+                        self.nodes[nid].send_cmd("sensor_gps_sim start")
+                        self.sensor_fault[nid] = False
+                    else:
+                        fcmd = "failure " + mode
+                        self.mark(f"PX4 #{nid}: {fcmd}", "fault")
+                        self.nodes[nid].send_cmd(fcmd)
                 else:
                     print("Comando não reconhecido. Digite 'live', '0: status', 'cut 0', 'quit', etc.")
             except Exception as exc:
                 print(f"[ERRO] {exc}")
+            sys.stdout.write("tmr-bench> ")
+            sys.stdout.flush()
+
+    def get_ui_state(self) -> Dict[str, object]:
+        """Retorna snapshot JSON em tempo real para a Interface 3D Wireframe."""
+        now = self.sniffer.now_s()
+        with self.sniffer._lock:
+            latest_s = dict(self.sniffer.latest_score)
+            latest_l = dict(self.sniffer.latest_lpi)
+            total_pkts = len(self.sniffer.packets)
+            hist_copy = {str(i): list(self.sniffer.ui_history[i]) for i in range(3)}
+            rates: Dict[int, float] = {}
+            for i in range(3):
+                ts_q = self.sniffer._recent_ts[i]
+                cutoff = now - 1.0
+                rates[i] = float(sum(1 for x in ts_q if x >= cutoff))
+
+        nodes_out: Dict[str, Dict[str, object]] = {}
+        active_confs: List[int] = []
+        actuating_ids: List[int] = []
+        max_epoch = 0
+
+        for i in range(3):
+            p = latest_s.get(i)
+            age_s = (now - p.t_s) if p else 999.0
+            online = (p is not None) and (age_s <= 0.35)
+            actuating = online and (p.confirmed_leader == i) and (p.voted_leader == i)
+            if online and p is not None:
+                active_confs.append(p.confirmed_leader)
+                max_epoch = max(max_epoch, p.leader_epoch)
+                if actuating:
+                    actuating_ids.append(i)
+            nodes_out[str(i)] = {
+                "id": i,
+                "online": online,
+                "link_up": self.net.link_up.get(i, False),
+                "proc_alive": self.nodes[i].alive,
+                "rebooting": self._rebooting.get(i, False),
+                "sensor_fault": self.sensor_fault.get(i, False),
+                "age_ms": age_s * 1000.0 if p else 9999.0,
+                "rate_hz": rates[i],
+                "raw_score": p.raw_score if (online and p and math.isfinite(p.raw_score)) else 0.0,
+                "filtered_score": p.filtered_score if (online and p and math.isfinite(p.filtered_score)) else 0.0,
+                "confirmed_leader": p.confirmed_leader if (online and p) else -1,
+                "voted_leader": p.voted_leader if (online and p) else -1,
+                "leader_epoch": p.leader_epoch if (online and p) else 0,
+                "actuating": actuating,
+            }
+
+        consensus_leader = self.sniffer.current_consensus_leader(max_age_s=0.35)
+        disagreement_now = bool(active_confs) and ((len(set(active_confs)) > 1) or (-1 in active_confs))
+        split_brain_now = len(actuating_ids) >= 2
+
+        if self._ui_last_eval_t is not None and now > self._ui_last_eval_t:
+            dt_ms = min(500.0, (now - self._ui_last_eval_t) * 1000.0)
+            if disagreement_now:
+                self._ui_disagreement_ms += dt_ms
+            if split_brain_now:
+                self._ui_split_brain_ms += dt_ms
+        self._ui_last_eval_t = now
+
+        leader_pos = [0.0, 0.0, 0.0]
+        leader_q = [1.0, 0.0, 0.0, 0.0]
+        lp = latest_l.get(consensus_leader) if consensus_leader >= 0 else None
+        if lp is None and latest_l:
+            lp = max(latest_l.values(), key=lambda x: x.t_s)
+        if lp is not None:
+            if all(math.isfinite(v) for v in lp.lpi_pos):
+                leader_pos = [lp.lpi_pos[0], lp.lpi_pos[1], lp.lpi_pos[2]]
+            if all(math.isfinite(v) for v in lp.lpi_q):
+                leader_q = [lp.lpi_q[0], lp.lpi_q[1], lp.lpi_q[2], lp.lpi_q[3]]
+
+        return {
+            "now_s": now,
+            "total_packets": total_pkts,
+            "consensus_leader": consensus_leader,
+            "max_epoch": max_epoch,
+            "disagreement_now": disagreement_now,
+            "split_brain_now": split_brain_now,
+            "disagreement_ms": self._ui_disagreement_ms,
+            "split_brain_ms": self._ui_split_brain_ms,
+            "leader_pos": leader_pos,
+            "leader_q": leader_q,
+            "altitude_m": max(0.0, -leader_pos[2]),
+            "in_flight": (-leader_pos[2]) > 0.35,
+            "current_test": self.current_test,
+            "current_test_desc": self.current_test_desc,
+            "current_test_step": self.current_test_step,
+            "nodes": nodes_out,
+            "history": hist_copy,
+            "events": [{"t_s": e.t_s, "label": e.label, "kind": e.kind} for e in self.events[-60:]],
+        }
+
+    def handle_ui_action(self, req: Dict[str, object]) -> Dict[str, object]:
+        """Executa ações de controle/injeção de falha vindas da UI Web."""
+        action = str(req.get("action", ""))
+        try:
+            with self._action_lock:
+                if action == "cut":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    self.mark(f"UI: cut cable PX4 #{nid}", "fault")
+                    self.net.cut_cable(nid)
+                    return {"ok": True}
+                if action == "replug":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    self.mark(f"UI: replug cable PX4 #{nid}", "recovery")
+                    self.net.replug_cable(nid)
+                    return {"ok": True}
+                if action == "kill":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    self.mark(f"UI: SIGKILL PX4 #{nid}", "fault")
+                    self.nodes[nid].kill_hard()
+                    self.sensor_fault[nid] = False
+                    return {"ok": True, "output": f"[PX4 #{nid}] SIGKILL enviado (energia cortada)."}
+                if action == "reboot":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    if self._rebooting.get(nid, False):
+                        return {"ok": False, "output": f"[PX4 #{nid}] Reboot já está em andamento..."}
+                    if self.nodes[nid].alive:
+                        return {"ok": False, "output": f"[PX4 #{nid}] Já está em execução."}
+                    self._rebooting[nid] = True
+                    self.mark(f"UI: reboot PX4 #{nid} (em andamento...)", "recovery")
+
+                    def _do_reboot(node_idx: int) -> None:
+                        try:
+                            self.nodes[node_idx].start()
+                            if self.nodes[node_idx].wait_boot(25.0):
+                                time.sleep(2.0)
+                                self.nodes[node_idx].send_cmd("sensor_can_publisher start -1")
+                                self.sensor_fault[node_idx] = False
+                                self.mark(f"UI: PX4 #{node_idx} reiniciada e online", "recovery")
+                            else:
+                                self.mark(f"UI: falha ao reiniciar PX4 #{node_idx}", "fault")
+                        finally:
+                            self._rebooting[node_idx] = False
+
+                    threading.Thread(target=_do_reboot, args=(nid,), daemon=True).start()
+                    return {"ok": True, "output": f"Reiniciando PX4 #{nid} em segundo plano..."}
+                if action == "fault_on":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    if not self.nodes[nid].alive:
+                        return {"ok": False, "output": f"[PX4 #{nid}] Processo desligado (faça Reboot primeiro)."}
+                    self.mark(f"UI: GPS stop + BARO +300Pa PX4 #{nid}", "fault")
+                    self.nodes[nid].send_cmd("sensor_gps_sim stop")
+                    self.nodes[nid].send_cmd("param set SIM_BARO_OFF_P 300")
+                    self.sensor_fault[nid] = True
+                    return {"ok": True, "output": f"[PX4 #{nid}] Falha injetada: sensor_gps_sim stop + SIM_BARO_OFF_P=300 Pa"}
+                if action == "fault_off":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    if not self.nodes[nid].alive:
+                        return {"ok": False, "output": f"[PX4 #{nid}] Processo desligado (faça Reboot primeiro)."}
+                    self.mark(f"UI: GPS start + BARO 0Pa PX4 #{nid}", "recovery")
+                    self.nodes[nid].send_cmd("param set SIM_BARO_OFF_P 0")
+                    self.nodes[nid].send_cmd("param set SIM_MAG_OFFSET_X 0")
+                    self.nodes[nid].send_cmd("sensor_gps_sim start")
+                    self.sensor_fault[nid] = False
+                    return {"ok": True, "output": f"[PX4 #{nid}] Sensores restaurados: SIM_BARO_OFF_P=0 + sensor_gps_sim start"}
+                if action == "takeoff":
+                    self.arm_and_takeoff()
+                    return {"ok": True, "output": "Armando e comandando takeoff (5 m) nas Pixhawks vivas..."}
+                if action == "land":
+                    self.command_land()
+                    return {"ok": True, "output": "Comandando pouso (commander land) nas Pixhawks vivas..."}
+                if action == "netem":
+                    target = str(req.get("target", "all"))
+                    delay = max(0.0, float(req.get("delay", 1.0)))  # type: ignore[arg-type]
+                    jitter = max(0.0, float(req.get("jitter", 0.5)))  # type: ignore[arg-type]
+                    loss = max(0.0, min(100.0, float(req.get("loss", 0.0))))  # type: ignore[arg-type]
+                    targets = [0, 1, 2] if target == "all" else [int(target)]
+                    kind = "recovery" if (loss == 0 and delay <= 2.0) else "fault"
+                    self.mark(f"UI: netem ({target}) {delay}ms±{jitter}ms loss={loss}%", kind)
+                    for idx in targets:
+                        self.net.set_netem(idx, delay, jitter, loss)
+                    return {"ok": True, "output": f"tc netem ({target}): delay={delay}ms ±{jitter}ms, loss={loss}%"}
+                if action == "cmd":
+                    nid = int(req["node"])  # type: ignore[arg-type]
+                    if not self.nodes[nid].alive:
+                        return {"ok": False, "output": f"[PX4 #{nid}] Processo desligado (faça Reboot primeiro)."}
+                    cmd = str(req.get("cmd", "")).strip()
+                    if not cmd:
+                        return {"ok": False, "output": "Comando vazio"}
+                    out = self.nodes[nid].query_cmd(cmd, wait_s=0.6)
+                    return {"ok": True, "output": "\n".join(out) if out else "(sem saída)"}
+                return {"ok": False, "error": f"ação desconhecida: {action}"}
+        except Exception as exc:
+            return {"ok": False, "output": f"ERRO: {exc}"}
 
     def finalize_reports(self) -> Tuple[Path, Path]:
         score_pkts = [p for p in self.sniffer.packets if p.msg_type == ETH_MSG_EKF_SCORE]
@@ -1351,11 +1780,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Bancada Real 3× Pixhawk em Ethernet Virtual (GD350)")
     parser.add_argument(
         "--test",
-        default="all",
-        help="Testes: all, ou lista separada por vírgula entre: steady,cable_cut,kill_leader,gps_fault,net_stress,double_fail",
+        default=None,
+        help="Testes automáticos: all, ou lista separada por vírgula (pode combinar com --ui para assistir ao vivo)",
     )
-    parser.add_argument("--interactive", action="store_true", help="Abre console interativo com as 3 Pixhawks ao vivo")
-    parser.add_argument("--build", action="store_true", help="Recompila GD_sitl_default antes de iniciar")
+    parser.add_argument("--interactive", action="store_true", help="Abre console interativo + Interface Web 3D com as 3 Pixhawks ao vivo")
+    parser.add_argument("--ui", action="store_true", help="Ativa a Interface Web 3D Wireframe (sozinha ou junto com --test)")
+    parser.add_argument("--no-ui", action="store_true", help="Desabilita a Interface Web 3D no modo --interactive")
+    parser.add_argument("--port", type=int, default=8765, help="Porta HTTP da Interface Web 3D (default: 8765)")
+    parser.add_argument("--build", action="store_true", help="Recompila GD_sitl_tmr_bench antes de iniciar")
     parser.add_argument("--build-dir", default=str(default_build), help="Diretório de build do GD_sitl_default")
     parser.add_argument("--out-dir", default=str(repo_root / "tmr_bench_runs"), help="Diretório para relatórios/logs")
     parser.add_argument("--delay-ms", type=float, default=1.0, help="Latência base do switch virtual em ms (default: 1.0)")
@@ -1383,21 +1815,75 @@ def main() -> None:
         "gps_fault": bench.test_gps_fault,
         "net_stress": bench.test_net_stress,
         "double_fail": bench.test_double_fail,
+        "inflight": bench.test_inflight_failover,
+    }
+    test_titles = {
+        "steady": "Steady-State — Consenso Nominal (3/3)",
+        "cable_cut": "Cable Cut — Corte e Reconexão de Cabo Ethernet",
+        "kill_leader": "Kill Leader — Queda Súbita de Energia (SIGKILL)",
+        "gps_fault": "GPS + Baro Fault — Falha de Sensores no Líder",
+        "net_stress": "Network Stress — Latência e Perda UDP (tc netem)",
+        "double_fail": "Double Fail — Falha Dupla Sequencial (3→2→1)",
+        "inflight": "In-Flight Failover — Voo 5m + GPS/Baro + SIGKILL",
     }
 
+    def _sig_to_kbint(signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt(f"Signal {signum}")
+
+    signal.signal(signal.SIGTERM, _sig_to_kbint)
+    signal.signal(signal.SIGHUP, _sig_to_kbint)
+
+    ui_server = None
     try:
+        run_tests_mode = (args.test is not None) or (not args.ui and not args.interactive)
+        enable_ui = args.ui or (args.interactive and not args.no_ui)
+        if enable_ui:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from tmr_ui import TmrWebUiServer
+            ui_server = TmrWebUiServer(bench, port=args.port)
+            ui_server.start()
+
         bench.start_cluster()
-        if args.interactive:
-            bench.interactive_shell()
-        else:
-            selected = list(test_map.keys()) if args.test == "all" else [t.strip() for t in args.test.split(",") if t.strip()]
-            for tname in selected:
+
+        if run_tests_mode:
+            test_spec = args.test if args.test is not None else "all"
+            selected = list(test_map.keys()) if test_spec == "all" else [t.strip() for t in test_spec.split(",") if t.strip()]
+            for idx, tname in enumerate(selected, start=1):
                 if tname not in test_map:
                     raise SystemExit(f"Teste desconhecido: {tname}. Opções: {', '.join(test_map.keys())}")
+                if ui_server and ui_server.shutdown_requested.is_set():
+                    print("[UI] Suíte interrompida pelo botão Encerrar.")
+                    break
+                bench.current_test = f"{tname} ({idx}/{len(selected)})"
+                bench.current_test_desc = test_titles.get(tname, tname)
+                bench.current_test_step = "Iniciando teste..."
                 verdict = test_map[tname]()
                 status_str = "PASS" if verdict.passed else "FAIL"
+                bench.current_test_step = f"[{status_str}] {verdict.summary}"
                 print(f"  => [{status_str}] {verdict.name}: {verdict.summary}")
+            if ui_server and not ui_server.shutdown_requested.is_set():
+                bench.current_test = "Suíte Concluída"
+                bench.current_test_desc = f"{len(bench.verdicts)} teste(s) finalizado(s)"
+                bench.mark("Suíte automática concluída!", "phase")
+                time.sleep(2.5)
+        elif args.interactive:
+            bench.current_test = "Modo Interativo"
+            bench.current_test_desc = "Controle manual via Console NSH + UI Web 3D"
+            bench.current_test_step = "Aguardando comandos do operador"
+            bench.interactive_shell(shutdown_event=ui_server.shutdown_requested if ui_server else None)
+        elif args.ui:
+            bench.current_test = "Modo UI Livre"
+            bench.current_test_desc = "Injeção de falhas e voo sob demanda pela UI Web 3D"
+            bench.current_test_step = "Pronto — use os botões da interface"
+            print(f"[UI] Abra http://localhost:{args.port} no navegador (Ctrl+C ou botão 'Encerrar' na UI para parar).")
+            try:
+                while not ui_server.shutdown_requested.is_set():  # type: ignore[union-attr]
+                    time.sleep(0.25)
+            except KeyboardInterrupt:
+                print("\n[UI] Interrompido pelo usuário.")
     finally:
+        if ui_server:
+            ui_server.stop()
         bench.stop_cluster()
         html_path, csv_path = bench.finalize_reports()
         print("\n================= RESUMO FINAL =================")

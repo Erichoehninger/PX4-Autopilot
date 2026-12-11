@@ -79,6 +79,10 @@
 #include <uORB/topics/vehicle_attitude.h>
 #include <uORB/topics/vehicle_global_position.h>
 #include <uORB/topics/vehicle_local_position.h>
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+#include <uORB/topics/ekf_score.h>
+#include <netinet/in.h>
+#endif
 
 #if defined(ENABLE_LOCKSTEP_SCHEDULER)
 #include <sys/time.h>
@@ -197,6 +201,34 @@ private:
 	hrt_abstime _airspeed_time{0};
 	hrt_abstime _dist_snsr_time{0};
 
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+	struct SihSharedAirframe {
+		int32_t sender_id;
+		uint8_t grounded;
+		uint8_t _pad[3];
+		double p_E[3];
+		float v_E[3];
+		float q_E[4];
+		float w_B[3];
+		float specific_force_E[3];
+		float lpos[3];
+		float v_N_dot[3];
+		float T_B[3];
+		float u[4];
+	};
+
+	static constexpr uint16_t SIH_SHARED_UDP_PORT = 14561;
+	uORB::Subscription _ekf_score_sub{ORB_ID(ekf_score)};
+	ekf_score_s _ekf_score{};
+	int _shared_sock{-1};
+	sockaddr_in _shared_bcast_addr{};
+	SihSharedAirframe _last_shared_state{};
+	hrt_abstime _last_shared_rx{0};
+	void setup_shared_airframe_socket();
+	void broadcast_shared_airframe(int32_t my_id);
+	bool receive_shared_airframe(int32_t my_id, hrt_abstime now);
+#endif
+
 	bool        _grounded{true};// whether the vehicle is on the ground
 
 	matrix::Vector3f    _T_B{};           // thrust force in body frame [N]
@@ -302,5 +334,8 @@ private:
 		(ParamFloat<px4::params::SIH_DISTSNSR_OVR>) _sih_distance_snsr_override,
 		(ParamFloat<px4::params::SIH_T_TAU>) _sih_thrust_tau,
 		(ParamInt<px4::params::SIH_VEHICLE_TYPE>) _sih_vtype
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+		, (ParamInt<px4::params::SYS_PX4_COMM_ID>) _sys_px4_comm_id
+#endif
 	)
 };

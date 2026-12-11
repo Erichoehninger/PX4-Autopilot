@@ -3,6 +3,7 @@
 #
 
 int32  instance_id
+int32  leader_id
 
 float32 vel_test
 float32 pos_test

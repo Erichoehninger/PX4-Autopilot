@@ -46,6 +46,8 @@ GTAGS
 *.creator.user
 *.files
 *.includes
+*.db
+
 
 # CLion ignores
 .idea
@@ -82,7 +84,7 @@ CPackSourceConfig.cmake
 CTestTestfile.cmake
 external/
 rules.ninja
-
+*.vsidx
 # in tree build
 **/*.a
 **/*.px4mod
@@ -109,3 +111,5 @@ src/systemcmds/topic_listener/listener_generated.cpp
 # colcon
 log/
 keys/
+tmr_bench_runs/
+

@@ -97,15 +97,14 @@ foreach(NameAndValue ${ConfigContents})
 	string(REGEX MATCH "^CONFIG[^=]+" Name ${NameAndValue})
 
 	if(Name)
-		# Find the value
-		string(REPLACE "${Name}=" "" Value ${NameAndValue})
+		        # Find the value
+        string(REPLACE "${Name}=" "" Value "${NameAndValue}")
 
-		# remove extra quotes
-		string(REPLACE "\"" "" Value ${Value})
+        # remove extra quotes
+        string(REPLACE "\"" "" Value "${Value}")
 
-		# Set the variable
-		#message(STATUS "${Name} ${Value}")
-		set(${Name} ${Value} CACHE INTERNAL "NUTTX DEFCONFIG: ${Name}" FORCE)
+        # Set the variable
+        set(${Name} "${Value}" CACHE INTERNAL "NUTTX DEFCONFIG: ${Name}" FORCE)
 	endif()
 endforeach()
 

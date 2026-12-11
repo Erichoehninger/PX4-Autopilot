@@ -48,6 +48,13 @@
 
 #include <drivers/drv_pwm_output.h>         // to get PWM flags
 #include <lib/drivers/device/Device.hpp>
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cstring>
+#endif
 
 using namespace math;
 using namespace matrix;
@@ -59,9 +66,106 @@ Sih::Sih() :
 
 Sih::~Sih()
 {
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+	if (_shared_sock >= 0) {
+		close(_shared_sock);
+		_shared_sock = -1;
+	}
+#endif
 	perf_free(_loop_perf);
 	perf_free(_loop_interval_perf);
 }
+
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+void Sih::setup_shared_airframe_socket()
+{
+	_shared_sock = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (_shared_sock < 0) {
+		return;
+	}
+
+	int enable = 1;
+	setsockopt(_shared_sock, SOL_SOCKET, SO_BROADCAST, &enable, sizeof(enable));
+	setsockopt(_shared_sock, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
+
+	sockaddr_in local{};
+	local.sin_family = AF_INET;
+	local.sin_port = htons(SIH_SHARED_UDP_PORT);
+	local.sin_addr.s_addr = INADDR_ANY;
+
+	if (bind(_shared_sock, reinterpret_cast<sockaddr *>(&local), sizeof(local)) < 0) {
+		close(_shared_sock);
+		_shared_sock = -1;
+		return;
+	}
+
+	int flags = fcntl(_shared_sock, F_GETFL, 0);
+	fcntl(_shared_sock, F_SETFL, flags | O_NONBLOCK);
+
+	memset(&_shared_bcast_addr, 0, sizeof(_shared_bcast_addr));
+	_shared_bcast_addr.sin_family = AF_INET;
+	_shared_bcast_addr.sin_port = htons(SIH_SHARED_UDP_PORT);
+	_shared_bcast_addr.sin_addr.s_addr = inet_addr("192.168.0.255");
+}
+
+void Sih::broadcast_shared_airframe(int32_t my_id)
+{
+	if (_shared_sock < 0) {
+		return;
+	}
+
+	SihSharedAirframe pkt{};
+	pkt.sender_id = my_id;
+	pkt.grounded = _grounded ? 1 : 0;
+
+	for (int i = 0; i < 3; i++) {
+		pkt.p_E[i] = _p_E(i);
+		pkt.v_E[i] = _v_E(i);
+		pkt.w_B[i] = _w_B(i);
+		pkt.specific_force_E[i] = _specific_force_E(i);
+		pkt.lpos[i] = _lpos(i);
+		pkt.v_N_dot[i] = _v_N_dot(i);
+		pkt.T_B[i] = _T_B(i);
+	}
+
+	for (int i = 0; i < 4; i++) {
+		pkt.q_E[i] = _q_E(i);
+		pkt.u[i] = _u[i];
+	}
+
+	sendto(_shared_sock, &pkt, sizeof(pkt), 0,
+	       reinterpret_cast<sockaddr *>(&_shared_bcast_addr), sizeof(_shared_bcast_addr));
+}
+
+bool Sih::receive_shared_airframe(int32_t my_id, hrt_abstime now)
+{
+	if (_shared_sock < 0) {
+		return false;
+	}
+
+	SihSharedAirframe pkt{};
+	bool got_new = false;
+
+	while (true) {
+		ssize_t ret = recvfrom(_shared_sock, &pkt, sizeof(pkt), 0, nullptr, nullptr);
+
+		if (ret < static_cast<ssize_t>(sizeof(pkt))) {
+			break;
+		}
+
+		if (pkt.sender_id == my_id) {
+			continue;
+		}
+
+		_last_shared_state = pkt;
+		_last_shared_rx = now;
+		got_new = true;
+	}
+
+	return got_new;
+}
+#endif
 
 void Sih::run()
 {
@@ -80,6 +184,11 @@ void Sih::run()
 					    static_cast<int32_t>(VehicleType::Last)));
 
 	_actuator_out_sub = uORB::Subscription{ORB_ID(actuator_outputs_sim)};
+
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+	srand(1234u + static_cast<unsigned>(_sys_px4_comm_id.get() + 1) * 7919u);
+	setup_shared_airframe_socket();
+#endif
 
 #if defined(ENABLE_LOCKSTEP_SCHEDULER)
 	lockstep_loop();
@@ -209,11 +318,64 @@ void Sih::sensor_step()
 	const float dt = (now - _last_run) * 1e-6f;
 	_last_run = now;
 
+#if defined(CONFIG_ARCH_BOARD_GD_SITL)
+	if (_ekf_score_sub.updated()) {
+		_ekf_score_sub.copy(&_ekf_score);
+	}
+
+	const int32_t raw_comm_id = _sys_px4_comm_id.get();
+	const int32_t my_id = (raw_comm_id >= 0) ? (raw_comm_id % 256) : -1;
+	const bool consensus_active = (_ekf_score.timestamp > 0) && ((now - _ekf_score.timestamp) < 500_ms);
+	const bool is_leader = (!consensus_active) || (my_id >= 0 && _ekf_score.leader_id == my_id);
+
+	receive_shared_airframe(my_id, now);
+
+	if (is_leader) {
+		read_motors(dt);
+		generate_force_and_torques(dt);
+		equations_of_motion(dt);
+
+		if (consensus_active) {
+			broadcast_shared_airframe(my_id);
+		}
+
+	} else if (_last_shared_rx > 0 && (now - _last_shared_rx) < 60_ms) {
+		// Serva acoplada ao mesmo corpo rigido fisico da lider (mesmo movimento, sensores/ruido proprios)
+		_grounded = (_last_shared_state.grounded != 0);
+
+		for (int i = 0; i < 3; i++) {
+			_p_E(i) = _last_shared_state.p_E[i];
+			_v_E(i) = _last_shared_state.v_E[i];
+			_w_B(i) = _last_shared_state.w_B[i];
+			_specific_force_E(i) = _last_shared_state.specific_force_E[i];
+			_lpos(i) = _last_shared_state.lpos[i];
+			_v_N_dot(i) = _last_shared_state.v_N_dot[i];
+			_T_B(i) = _last_shared_state.T_B[i];
+		}
+
+		for (int i = 0; i < 4; i++) {
+			_q_E(i) = _last_shared_state.q_E[i];
+			_u[i] = _last_shared_state.u[i];
+		}
+
+		ecefToNed();
+
+	} else {
+		// Nenhum lider dirigindo os motores no momento (janela de failover): motores caem e gravidade atua
+		for (int i = 0; i < 4; i++) {
+			_u[i] = _u[i] + dt / _T_TAU * (0.0f - _u[i]);
+		}
+
+		generate_force_and_torques(dt);
+		equations_of_motion(dt);
+	}
+#else
 	read_motors(dt);
 
 	generate_force_and_torques(dt);
 
 	equations_of_motion(dt);
+#endif
 
 	reconstruct_sensors_signals(now);
 
